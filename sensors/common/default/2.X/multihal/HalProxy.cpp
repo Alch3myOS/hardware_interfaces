@@ -22,9 +22,13 @@
 #include "hardware_legacy/power.h"
 
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <thread>
@@ -79,6 +83,29 @@ size_t extractSubHalIndex(int32_t sensorHandle) {
 int64_t msFromNs(int64_t nanos) {
     constexpr int64_t nanosecondsInAMillsecond = 1000000;
     return nanos / nanosecondsInAMillsecond;
+}
+
+static const char* const kSensorHubNodes[] = {"/dev/acd-com.google.usf.sc",
+                                              "/dev/acd-com.google.usf"};
+static constexpr int64_t kNsPerSecond = INT64_C(1000000000);
+static constexpr int64_t kHubStuckNs = 20 * kNsPerSecond;
+static constexpr int kHubStuckMinFailures = 3;
+static constexpr int64_t kHubSettledNs = 10 * kNsPerSecond;
+
+static int64_t clockNs(clockid_t clock) {
+    struct timespec ts;
+    clock_gettime(clock, &ts);
+    return ts.tv_sec * kNsPerSecond + ts.tv_nsec;
+}
+
+static int64_t sensorHubNodeCtimeNs() {
+    for (const char* node : kSensorHubNodes) {
+        struct stat st;
+        if (stat(node, &st) == 0) {
+            return st.st_ctim.tv_sec * kNsPerSecond + st.st_ctim.tv_nsec;
+        }
+    }
+    return -1;
 }
 
 HalProxy::HalProxy() {
@@ -162,8 +189,12 @@ Return<Result> HalProxy::activate(int32_t sensorHandle, bool enabled) {
     if (!isSubHalIndexValid(sensorHandle)) {
         return Result::BAD_VALUE;
     }
-    return getSubHalForSensorHandle(sensorHandle)
-            ->activate(clearSubHalIndex(sensorHandle), enabled);
+    Result result = getSubHalForSensorHandle(sensorHandle)
+                            ->activate(clearSubHalIndex(sensorHandle), enabled);
+    if (enabled) {
+        noteSubHalResult(result);
+    }
+    return result;
 }
 
 Return<Result> HalProxy::initialize_2_1(
@@ -279,8 +310,48 @@ Return<Result> HalProxy::batch(int32_t sensorHandle, int64_t samplingPeriodNs,
     if (!isSubHalIndexValid(sensorHandle)) {
         return Result::BAD_VALUE;
     }
-    return getSubHalForSensorHandle(sensorHandle)
-            ->batch(clearSubHalIndex(sensorHandle), samplingPeriodNs, maxReportLatencyNs);
+    Result result = getSubHalForSensorHandle(sensorHandle)
+                            ->batch(clearSubHalIndex(sensorHandle), samplingPeriodNs,
+                                    maxReportLatencyNs);
+    noteSubHalResult(result);
+    return result;
+}
+
+void HalProxy::noteSubHalResult(Result result) {
+    std::lock_guard<std::mutex> lock(mHubWatchdogMutex);
+    if (result == Result::OK) {
+        mHubNodeCtimeWhenWorkingNs = sensorHubNodeCtimeNs();
+        mHubFailingSinceNs = 0;
+        mHubFailures = 0;
+        mHubWaitLogged = false;
+        return;
+    }
+    if (result != Result::INVALID_OPERATION || mHubNodeCtimeWhenWorkingNs < 0) {
+        return;
+    }
+    const int64_t now = clockNs(CLOCK_BOOTTIME);
+    if (mHubFailures++ == 0) {
+        mHubFailingSinceNs = now;
+    }
+    if (mHubFailures < kHubStuckMinFailures || now - mHubFailingSinceNs < kHubStuckNs) {
+        return;
+    }
+    const int64_t nodeCtime = sensorHubNodeCtimeNs();
+    const bool hubRestarted = nodeCtime >= 0 && nodeCtime != mHubNodeCtimeWhenWorkingNs;
+    if (!hubRestarted || clockNs(CLOCK_REALTIME) - nodeCtime < kHubSettledNs) {
+        if (!mHubWaitLogged) {
+            ALOGW("Sensor requests failing for %" PRId64 " s (%d); sensor hub %s",
+                  (now - mHubFailingSinceNs) / kNsPerSecond, mHubFailures,
+                  hubRestarted ? "restarted, waiting for it to settle"
+                               : "hasn't restarted, waiting");
+            mHubWaitLogged = true;
+        }
+        return;
+    }
+    ALOGE("Sensor requests failing for %" PRId64 " s (%d) since the sensor hub restarted; "
+          "restarting the sensors HAL so it connects to the hub again",
+          (now - mHubFailingSinceNs) / kNsPerSecond, mHubFailures);
+    _exit(EXIT_FAILURE);
 }
 
 Return<Result> HalProxy::flush(int32_t sensorHandle) {

@@ -356,6 +356,18 @@ class HalProxy : public V2_0::implementation::IScopedWakelockRefCounter,
      */
     bool isSubHalIndexValid(int32_t sensorHandle);
 
+    void noteSubHalResult(Result result);
+
+    std::mutex mHubWatchdogMutex;
+
+    int64_t mHubFailingSinceNs = 0;
+
+    int mHubFailures = 0;
+
+    int64_t mHubNodeCtimeWhenWorkingNs = -1;
+
+    bool mHubWaitLogged = false;
+
     /**
      * Count the number of wakeup events in the first n events of the vector.
      *
